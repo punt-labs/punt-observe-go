@@ -233,7 +233,13 @@ jobs:
 
   notify:
     needs: [publish, published]
-    if: ${{ always() && needs.publish.result == 'success' && needs.published.result != 'success' }}
+    if: >-
+      ${{ always() && github.repository == 'punt-labs/punt-observe-go' &&
+          github.ref == 'refs/heads/main' &&
+          (needs.publish.result == 'failure' || needs.publish.result == 'cancelled' ||
+           needs.published.result == 'failure' || needs.published.result == 'cancelled') }}
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -246,8 +252,10 @@ jobs:
           BIFF_RELAY_URL: ${{ vars.BIFF_RELAY_URL }}
           BIFF_RELAY_TOKEN: ${{ secrets.BIFF_RELAY_TOKEN }}
           BIFF_RELAY_TLS_HANDSHAKE_FIRST: ${{ vars.BIFF_RELAY_TLS_HANDSHAKE_FIRST }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISHED_RESULT: ${{ needs.published.result }}
         run: |
           : "${BIFF_RELAY_URL:?BIFF_RELAY_URL is required}"
           : "${BIFF_RELAY_TOKEN:?BIFF_RELAY_TOKEN is required}"
           uvx --from punt-biff==1.19.0 biff --no-telemetry --user github-actions write jmf-pobox \
-            "Published Go module verification failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            "Go module release issue (publish: $PUBLISH_RESULT, verification: $PUBLISHED_RESULT): $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
