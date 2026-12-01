@@ -1,0 +1,82 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'punt-labs/punt-observe-go' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.previous.outputs.run }}
+    steps:
+      - id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+            -f branch=main -f status=completed -f per_page=1 \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .head_sha')
+          if [[ "$previous" == "$GITHUB_SHA" ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  coverage:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        go: ["1.26.x"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: ${{ matrix.go }}
+      - run: make coverage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-${{ matrix.os }}-go-${{ matrix.go }}
+          path: .tmp/coverage-*.out
+          include-hidden-files: true
+          if-no-files-found: error
+
+  notify:
+    needs: [plan, coverage]
+    if: >-
+      ${{ always() && github.repository == 'punt-labs/punt-observe-go' &&
+          github.ref == 'refs/heads/main' &&
+          (needs.plan.result != 'success' ||
+           (needs.plan.outputs.run == 'true' && needs.coverage.result != 'success')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Notify the Nightly owner
+        env:
+          BIFF_RELAY_URL: ${{ vars.BIFF_RELAY_URL }}
+          BIFF_RELAY_TOKEN: ${{ secrets.BIFF_RELAY_TOKEN }}
+          BIFF_RELAY_TLS_HANDSHAKE_FIRST: ${{ vars.BIFF_RELAY_TLS_HANDSHAKE_FIRST }}
+        run: |
+          : "${BIFF_RELAY_URL:?BIFF_RELAY_URL is required}"
+          : "${BIFF_RELAY_TOKEN:?BIFF_RELAY_TOKEN is required}"
+          uvx --from punt-biff==1.19.0 biff --no-telemetry --user github-actions write jmf-pobox \
+            "Nightly failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

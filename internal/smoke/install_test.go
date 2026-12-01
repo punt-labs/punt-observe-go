@@ -24,22 +24,36 @@ import (
 func TestInstalledSmoke(t *testing.T) {
 	bin := t.TempDir()
 	home := t.TempDir()
-	install := exec.CommandContext(t.Context(), "go", "install", "./cmd/punt-observe-smoke")
-	install.Dir = "../.."
-	install.Env = append(os.Environ(), "GOBIN="+bin, "CGO_ENABLED=0")
-	out, err := install.CombinedOutput()
-	require.NoError(t, err, "%s", out)
+	binary := os.Getenv("PUNT_SMOKE_BINARY")
+	coverageDir := os.Getenv("PUNT_SMOKE_COVERAGE_DIR")
+	if binary == "" {
+		binary = filepath.Join(bin, "punt-observe-smoke")
+		args := []string{"install"}
+		if coverageDir != "" {
+			args = append(args, "-cover", "-coverpkg=./...")
+		}
+		install := exec.CommandContext(t.Context(), "go", append(args, "./cmd/punt-observe-smoke")...)
+		install.Dir = "../.."
+		install.Env = append(os.Environ(), "GOBIN="+bin, "CGO_ENABLED=0")
+		out, err := install.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	} else {
+		require.Empty(t, coverageDir, "installed coverage requires an instrumented build")
+		require.True(t, filepath.IsAbs(binary), "PUNT_SMOKE_BINARY must be an absolute path")
+	}
 	imports := exec.CommandContext(t.Context(), "go", "list", "-f", "{{join .Imports \"\\n\"}}", "./internal/smoke")
 	imports.Dir = "../.."
-	out, err = imports.CombinedOutput()
+	out, err := imports.CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	assert.NotContains(t, string(out), "go.opentelemetry.io")
 	assert.NotContains(t, string(out), "database/sql")
-	binary := filepath.Join(bin, "punt-observe-smoke")
 	command := func(args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(t.Context(), binary, args...)
 		cmd.Dir = bin
 		cmd.Env = append(os.Environ(), "HOME="+home, "PUNT_TELEMETRY=", "PUNT_OBSERVE_SMOKE_TELEMETRY=")
+		if coverageDir != "" {
+			cmd.Env = append(cmd.Env, "GOCOVERDIR="+coverageDir)
+		}
 		return cmd
 	}
 	roles := []string{"cli", "server", "hook"}

@@ -1,0 +1,261 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Go module version to publish (v0.x.y or v1.x.y)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.repository == 'punt-labs/punt-observe-go' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      GOENV: "off"
+      GOWORK: "off"
+      GOPRIVATE: github.com/punt-labs/punt-observe-go
+    steps:
+      - id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version-file: go.mod
+      - name: Capture the Go module candidate once from the exact source commit
+        run: |
+          module=github.com/punt-labs/punt-observe-go
+          candidate=$(go mod download -json "$module@$GITHUB_SHA")
+          jq -e --arg sha "$GITHUB_SHA" '.Origin.Hash == $sha' <<< "$candidate"
+          version=$(jq -er '.Version' <<< "$candidate")
+          path="candidate/$module/@v/$version"
+          mkdir -p "$(dirname "$path")"
+          for kind in Info GoMod Zip; do
+            source=$(jq -er --arg kind "$kind" '.[$kind]' <<< "$candidate")
+            cp "$source" "$path.${source##*.}"
+          done
+          printf '%s\n' "$GITHUB_SHA" > candidate/commit
+          printf '%s\n' "$version" > candidate/version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: module-candidate
+          path: candidate/
+          if-no-files-found: error
+
+  candidate:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      GOENV: "off"
+      GOWORK: "off"
+      GONOSUMDB: github.com/punt-labs/punt-observe-go
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: module-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Verify the immutable source candidate through Go's installer
+        run: |
+          set -o pipefail
+          module=github.com/punt-labs/punt-observe-go
+          candidate="$RUNNER_TEMP/candidate"
+          [[ "$(cat "$candidate/commit")" == "$GITHUB_SHA" ]]
+          version=$(cat "$candidate/version")
+          export GOPROXY="file://$candidate,https://proxy.golang.org"
+          export GOBIN="$RUNNER_TEMP/candidate-bin"
+          downloaded=$(go mod download -json "$module@$version")
+          cmp "$(jq -er '.Zip' <<< "$downloaded")" "$candidate/$module/@v/$version.zip"
+          go install -trimpath "$module/cmd/punt-observe-smoke@$version"
+          go version -m "$GOBIN/punt-observe-smoke" |
+            awk -v module="$module" -v version="$version" \
+              '$1 == "mod" && $2 == module && $3 == version { found = 1 } END { exit !found }'
+          CGO_ENABLED=1 PUNT_SMOKE_BINARY="$GOBIN/punt-observe-smoke" make smoke
+
+  publish:
+    needs: [prepare, candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      budget_started_at: ${{ steps.tag.outputs.budget_started_at }}
+      budget_attempt: ${{ steps.tag.outputs.budget_attempt }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: module-candidate
+      - name: Publish the candidate commit as a Go module version
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          candidate_sha=$(cat commit)
+          [[ "$candidate_sha" == "$GITHUB_SHA" ]]
+          refs="repos/$GITHUB_REPOSITORY/git"
+          tag_sha=
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            if ! tag_sha=$(gh api "$refs/ref/tags/$VERSION" --jq '.object.sha' 2>&1); then
+              if [[ "$tag_sha" != *"(HTTP 404)"* ]]; then
+                printf '%s\n' "$tag_sha" >&2
+                exit 1
+              fi
+              tag_sha=
+            else
+              if [[ "$tag_sha" != "$candidate_sha" ]]; then
+                printf 'Existing tag %s does not identify the verified candidate\n' "$VERSION" >&2
+                exit 1
+              fi
+            fi
+          fi
+          if [[ -z "$tag_sha" ]]; then
+            budget_started_at=$(date +%s)
+            gh api --method POST "$refs/refs" \
+              -f ref="refs/tags/$VERSION" -f sha="$candidate_sha"
+          else
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at')
+            budget_started_at=$(python3 - "$started" <<'PY'
+          import sys
+          from datetime import datetime, timezone
+
+          started = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+          print(int(started.replace(tzinfo=timezone.utc).timestamp()))
+          PY
+          )
+          fi
+          printf 'budget_started_at=%s\nbudget_attempt=%s\n' "$budget_started_at" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  published:
+    needs: [prepare, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 2
+    env:
+      GOENV: "off"
+      GOWORK: "off"
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOFLAGS: "-mod=mod"
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install and exercise the published version via the public Go proxy
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUDGET_STARTED_AT: ${{ needs.publish.outputs.budget_started_at }}
+          BUDGET_ATTEMPT: ${{ needs.publish.outputs.budget_attempt }}
+        run: |
+          set -o pipefail
+          if [[ "$BUDGET_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo 'Rerun the publish job to refresh the post-release verification budget' >&2
+            exit 1
+          fi
+          [[ "$BUDGET_STARTED_AT" =~ ^[0-9]+$ ]]
+          check_budget() {
+            local elapsed
+            elapsed=$(($(date +%s) - BUDGET_STARTED_AT))
+            if (( elapsed < 0 || elapsed >= 120 )); then
+              printf 'Post-release verification exceeded its budget: %s seconds into the verification window\n' "$elapsed" >&2
+              return 1
+            fi
+          }
+          check_budget
+          module=github.com/punt-labs/punt-observe-go
+          export GOMODCACHE
+          GOMODCACHE=$(mktemp -d "$RUNNER_TEMP/go-mod.XXXXXX")
+          export GOBIN="$RUNNER_TEMP/published-bin"
+          for attempt in 1 2 3; do
+            if result=$(go mod download "$module@$VERSION" 2>&1); then
+              break
+            fi
+            printf '%s\n' "$result" >&2
+            [[ "$attempt" != 3 && "$result" =~ :\ (404\ Not\ Found|410\ Gone) ]] || exit 1
+            sleep 5
+          done
+          go install -trimpath "$module/cmd/punt-observe-smoke@$VERSION"
+          go version -m "$GOBIN/punt-observe-smoke" |
+            awk -v module="$module" -v version="$VERSION" \
+              '$1 == "mod" && $2 == module && $3 == version { found = 1 } END { exit !found }'
+          export HOME="$RUNNER_TEMP/published-home"
+          mkdir -p "$HOME"
+          PUNT_TELEMETRY='' PUNT_OBSERVE_SMOKE_TELEMETRY='' "$GOBIN/punt-observe-smoke" -spawn -records 1
+          root="$HOME/.punt-labs/punt-observe-smoke"
+          grep -Fq 'Detached smoke worker completed' "$root/logs/punt-observe-smoke.log"
+          signals=$(python3 - "$root/telemetry.db" <<'PY'
+          import sqlite3
+          import sys
+          from contextlib import closing
+          from pathlib import Path
+
+          with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)) as db:
+              for signal, in db.execute("SELECT signal FROM signals ORDER BY signal"):
+                  print(signal)
+          PY
+          )
+          [[ "$signals" == $'counter\nevent\nspan' ]]
+          check_budget
+          printf 'Go proxy %s: installed version and detached operation verified\n' "$VERSION"
+
+  notify:
+    needs: [publish, published]
+    if: >-
+      ${{ always() && github.repository == 'punt-labs/punt-observe-go' &&
+          github.ref == 'refs/heads/main' &&
+          (needs.publish.result == 'failure' || needs.publish.result == 'cancelled' ||
+           needs.published.result == 'failure' || needs.published.result == 'cancelled') }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Notify the release owner
+        env:
+          BIFF_RELAY_URL: ${{ vars.BIFF_RELAY_URL }}
+          BIFF_RELAY_TOKEN: ${{ secrets.BIFF_RELAY_TOKEN }}
+          BIFF_RELAY_TLS_HANDSHAKE_FIRST: ${{ vars.BIFF_RELAY_TLS_HANDSHAKE_FIRST }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISHED_RESULT: ${{ needs.published.result }}
+        run: |
+          : "${BIFF_RELAY_URL:?BIFF_RELAY_URL is required}"
+          : "${BIFF_RELAY_TOKEN:?BIFF_RELAY_TOKEN is required}"
+          uvx --from punt-biff==1.19.0 biff --no-telemetry --user github-actions write jmf-pobox \
+            "Go module release issue (publish: $PUBLISH_RESULT, verification: $PUBLISHED_RESULT): $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

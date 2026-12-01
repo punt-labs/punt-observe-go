@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Run the local quality gates, installed smoke and Gitleaks on pull requests;
+  collect nightly coverage and verify tagged Go module releases on Linux
+  and macOS.
+
 ### Fixed
 
 - Bound waiting for the diagnostic rotation lock at startup and during writes.

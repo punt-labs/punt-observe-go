@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  # Deleting a remote ref transmits no commits.
+  if [ "$local_sha" = "$zero" ]; then
+    continue
+  fi
+  # Scan the full history when the remote tip is new or unknown locally.
+  if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    remote_sha=$zero
+  fi
+  BASE_SHA=$remote_sha HEAD_SHA=$local_sha make secret-scan || exit 1
+done
+make test
