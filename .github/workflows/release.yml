@@ -123,6 +123,9 @@ jobs:
 
   published:
     needs: [prepare, publish]
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -144,18 +147,34 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Get the rerun attempt's start time
+        if: github.run_attempt > 1
+        id: retry-budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at')
+          timestamp=$(python3 - "$started" <<'PY'
+          import sys
+          from datetime import datetime, timezone
+
+          started = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+          print(int(started.replace(tzinfo=timezone.utc).timestamp()))
+          PY
+          )
+          printf 'started_at=%s\n' "$timestamp" >> "$GITHUB_OUTPUT"
       - name: Install and exercise the published version via the public Go proxy
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          PUBLISHED_AT: ${{ needs.publish.outputs.published_at }}
+          BUDGET_STARTED_AT: ${{ steps.retry-budget.outputs.started_at || needs.publish.outputs.published_at }}
         run: |
           set -o pipefail
-          [[ "$PUBLISHED_AT" =~ ^[0-9]+$ ]]
+          [[ "$BUDGET_STARTED_AT" =~ ^[0-9]+$ ]]
           check_budget() {
             local elapsed
-            elapsed=$(($(date +%s) - PUBLISHED_AT))
+            elapsed=$(($(date +%s) - BUDGET_STARTED_AT))
             if (( elapsed < 0 || elapsed >= 120 )); then
-              printf 'Post-release verification exceeded its budget: %s seconds from tag publication\n' "$elapsed" >&2
+              printf 'Post-release verification exceeded its budget: %s seconds into the verification window\n' "$elapsed" >&2
               return 1
             fi
           }

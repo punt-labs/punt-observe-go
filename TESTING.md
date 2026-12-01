@@ -37,7 +37,7 @@ parent and worker processes. No percentage threshold is enforced.
 | PR and merge to main | [Test](.github/workflows/test.yml) and [Docs](.github/workflows/docs.yml) run in parallel. Require the GitHub Actions contexts `lint`, `test (ubuntu-latest)`, `test (macos-latest)`, `gitleaks`, and `docs` on `main`. |
 | Nightly | [Nightly](.github/workflows/nightly.yml) runs both native platforms at 07:23 UTC, skips the matrix when the latest completed run succeeded on the same SHA, uploads commit-linked coverage, and alerts `jmf-pobox` via Biff on a failure. It has a one-hour budget and does not gate PRs. |
 | Release candidate | [Release](.github/workflows/release.yml) verifies the captured source candidate via native installs and full installed smoke on both platforms, with a 15-minute budget per leg; failure prevents tagging. |
-| Post-release | Both native runners fetch the exact version from the public Go proxy with fresh module caches, assert its build info, and verify a detached run. Both must finish in under two minutes from the tag request. Failures alert `jmf-pobox`; the tag is already published. |
+| Post-release | Both native runners fetch the exact version from the public Go proxy with fresh module caches, assert its build info, and verify a detached run. Both must finish in under two minutes from the tag request, or from the attempt start when rerunning failed jobs. Failures alert `jmf-pobox`; the tag is already published. |
 
 The expected slowest PR leg is the native race-test/installed-smoke job on
 a cold runner. The target is five minutes wall clock; the jobs time out
