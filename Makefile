@@ -60,7 +60,8 @@ tools: ## Install the pinned, checksum-verified golangci-lint release
 	url=https://github.com/golangci/golangci-lint/releases/download/v$(GOLANGCI_LINT_VERSION); \
 	cd "$$work"; \
 	curl -fsSLO "$$url/$$archive"; curl -fsSLO "$$url/$$base-checksums.txt"; \
-	grep -F "  $$archive" "$$base-checksums.txt" | shasum -a 256 -c -; \
+	checksum=$$(awk -v archive="$$archive" '$$2 == archive { print; matched++ } END { exit matched != 1 }' "$$base-checksums.txt"); \
+	printf '%s\n' "$$checksum" | shasum -a 256 -c -; \
 	tar xzf "$$archive"; install -m 0755 "$${archive%.tar.gz}/golangci-lint" "$(GOLANGCI_LINT)"
 
 gitleaks-tool: ## Install the version of Gitleaks shared by local hooks and CI
