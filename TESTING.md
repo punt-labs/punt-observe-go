@@ -11,13 +11,14 @@ installer scripts, binary releases, real-provider tests, or agent harnesses.
 
 Use a native Linux or macOS host with Go 1.26, a C compiler for `-race`,
 Node.js 24/npm for Markdown lint, and Make. Run `make tools gitleaks-tool hooks`
-to provision pinned linters and install the hooks. Existing custom hooks
-must call the targets below instead of being overwritten.
+to provision pinned linters and install the hooks. The installer refuses
+hooks directories outside this repository's Git directory. Existing custom
+hooks must call the targets below instead of being overwritten.
 
 | Check | Command and behavior |
 | --- | --- |
 | Pre-commit | `make pre-commit` scans the staged diff with Gitleaks. A finding or scanner error blocks the commit; target under 30 seconds. |
-| Pre-push | `make test` runs the credential-free race suite and installed checkout smoke. Failure blocks the push; target under three minutes. |
+| Pre-push | The hook runs `make secret-scan` for each outgoing ref, then `make test` for the credential-free race suite and installed checkout smoke. Failure blocks the push; target under three minutes. |
 | Quality | `make check` runs the pinned Go lint and format checks, Markdown lint, and the default tests. |
 | Installed E2E | `make smoke` installs and runs the example in an isolated home. It verifies multiple writers, rotation, redaction, SQLite capture, detached workers, and startup under a held lock. |
 | Subprocess | `go test -race -count=1 -run '^Test(IndependentWritersRotate\|InstalledSmoke)$' ./logging ./internal/smoke` selects local process-boundary tests. |
@@ -36,7 +37,7 @@ parent and worker processes. No percentage threshold is enforced.
 | PR and merge to main | [Test](.github/workflows/test.yml) and [Docs](.github/workflows/docs.yml) run in parallel. Require the GitHub Actions contexts `lint`, `test (ubuntu-latest)`, `test (macos-latest)`, `gitleaks`, and `docs` on `main`. |
 | Nightly | [Nightly](.github/workflows/nightly.yml) runs both native platforms at 07:23 UTC, skips the matrix when the latest completed run succeeded on the same SHA, uploads commit-linked coverage, and alerts `jmf-pobox` via Biff on a failure. It has a one-hour budget and does not gate PRs. |
 | Release candidate | [Release](.github/workflows/release.yml) verifies the captured source candidate via native installs and full installed smoke on both platforms, with a 15-minute budget per leg; failure prevents tagging. |
-| Post-release | Both native runners install the exact public Go module version, assert its build info, and verify a detached run's diagnostics and SQLite signals. Each leg is capped at two minutes. Failures alert `jmf-pobox`; the tag is already published. |
+| Post-release | Both native runners fetch the exact version from the public Go proxy with fresh module caches, assert its build info, and verify a detached run. Both must finish in under two minutes from the tag request. Failures alert `jmf-pobox`; the tag is already published. |
 
 The expected slowest PR leg is the native race-test/installed-smoke job on
 a cold runner. The target is five minutes wall clock; the jobs time out

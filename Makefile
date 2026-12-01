@@ -68,7 +68,15 @@ gitleaks-tool: ## Install the version of Gitleaks shared by local hooks and CI
 	GOBIN="$(GOBIN)" go install github.com/zricethezav/gitleaks/v8@v$(GITLEAKS_VERSION)
 
 hooks: ## Install local pre-commit and pre-push hooks without replacing other hooks
-	@set -eu; hooks=$$(git rev-parse --git-path hooks); \
+	@set -eu; \
+	git_dir=$$(git rev-parse --path-format=absolute --git-common-dir); \
+	git_dir=$$(cd -P "$$git_dir" && pwd -P); \
+	hooks_path=$$(git rev-parse --path-format=absolute --git-path hooks); \
+	hooks=$$(cd -P "$$hooks_path" 2>/dev/null && pwd -P) || { echo "Hooks directory unavailable: $$hooks_path" >&2; exit 1; }; \
+	case "$$hooks" in \
+	  "$$git_dir"/*) ;; \
+	  *) echo "Refusing to install hooks outside this repository's Git directory: $$hooks" >&2; exit 1 ;; \
+	esac; \
 	for name in pre-commit pre-push; do \
 	  if test -e "$$hooks/$$name" || test -L "$$hooks/$$name"; then \
 	    cmp -s ".github/$$name" "$$hooks/$$name" || { echo "Existing $$name hook: $$hooks/$$name" >&2; exit 1; }; \
@@ -91,4 +99,4 @@ secret-scan: ## Scan commits in BASE_SHA..HEAD_SHA with pinned Gitleaks
 	  git cat-file -e "$$BASE_SHA^{commit}"; \
 	  range="$$BASE_SHA..$$HEAD_SHA"; \
 	fi; \
-	$(gitleaks) --log-opts="$$range"
+	$(gitleaks) --log-opts="--diff-merges=separate $$range"

@@ -102,19 +102,24 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+    outputs:
+      published_at: ${{ steps.tag.outputs.published_at }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: module-candidate
       - name: Publish the candidate commit as a Go module version
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           candidate_sha=$(cat commit)
           [[ "$candidate_sha" == "$GITHUB_SHA" ]]
+          published_at=$(date +%s)
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
             -f ref="refs/tags/$VERSION" -f sha="$candidate_sha"
+          printf 'published_at=%s\n' "$published_at" >> "$GITHUB_OUTPUT"
 
   published:
     needs: [prepare, publish]
@@ -129,6 +134,7 @@ jobs:
       GOWORK: "off"
       GOPROXY: https://proxy.golang.org
       GOSUMDB: sum.golang.org
+      GOFLAGS: "-mod=mod"
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -137,12 +143,26 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: Install and exercise the published version via the public Go proxy
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISHED_AT: ${{ needs.publish.outputs.published_at }}
         run: |
           set -o pipefail
+          [[ "$PUBLISHED_AT" =~ ^[0-9]+$ ]]
+          check_budget() {
+            local elapsed
+            elapsed=$(($(date +%s) - PUBLISHED_AT))
+            if (( elapsed < 0 || elapsed >= 120 )); then
+              printf 'Post-release verification exceeded its budget: %s seconds from tag publication\n' "$elapsed" >&2
+              return 1
+            fi
+          }
+          check_budget
           module=github.com/punt-labs/punt-observe-go
+          export GOMODCACHE
+          GOMODCACHE=$(mktemp -d "$RUNNER_TEMP/go-mod.XXXXXX")
           export GOBIN="$RUNNER_TEMP/published-bin"
           for attempt in 1 2 3; do
             if result=$(go mod download "$module@$VERSION" 2>&1); then
@@ -173,6 +193,7 @@ jobs:
           PY
           )
           [[ "$signals" == $'counter\nevent\nspan' ]]
+          check_budget
           printf 'Go proxy %s: installed version and detached operation verified\n' "$VERSION"
 
   notify:
