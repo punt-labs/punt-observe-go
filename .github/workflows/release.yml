@@ -101,9 +101,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: write
     outputs:
-      published_at: ${{ steps.tag.outputs.published_at }}
+      budget_started_at: ${{ steps.tag.outputs.budget_started_at }}
+      budget_attempt: ${{ steps.tag.outputs.budget_attempt }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -116,16 +118,41 @@ jobs:
         run: |
           candidate_sha=$(cat commit)
           [[ "$candidate_sha" == "$GITHUB_SHA" ]]
-          published_at=$(date +%s)
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$VERSION" -f sha="$candidate_sha"
-          printf 'published_at=%s\n' "$published_at" >> "$GITHUB_OUTPUT"
+          refs="repos/$GITHUB_REPOSITORY/git"
+          tag_sha=
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            if ! tag_sha=$(gh api "$refs/ref/tags/$VERSION" --jq '.object.sha' 2>&1); then
+              if [[ "$tag_sha" != *"(HTTP 404)"* ]]; then
+                printf '%s\n' "$tag_sha" >&2
+                exit 1
+              fi
+              tag_sha=
+            else
+              if [[ "$tag_sha" != "$candidate_sha" ]]; then
+                printf 'Existing tag %s does not identify the verified candidate\n' "$VERSION" >&2
+                exit 1
+              fi
+            fi
+          fi
+          if [[ -z "$tag_sha" ]]; then
+            budget_started_at=$(date +%s)
+            gh api --method POST "$refs/refs" \
+              -f ref="refs/tags/$VERSION" -f sha="$candidate_sha"
+          else
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at')
+            budget_started_at=$(python3 - "$started" <<'PY'
+          import sys
+          from datetime import datetime, timezone
+
+          started = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+          print(int(started.replace(tzinfo=timezone.utc).timestamp()))
+          PY
+          )
+          fi
+          printf 'budget_started_at=%s\nbudget_attempt=%s\n' "$budget_started_at" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   published:
     needs: [prepare, publish]
-    permissions:
-      actions: read
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -147,28 +174,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Get the rerun attempt's start time
-        if: github.run_attempt > 1
-        id: retry-budget
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at')
-          timestamp=$(python3 - "$started" <<'PY'
-          import sys
-          from datetime import datetime, timezone
-
-          started = datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
-          print(int(started.replace(tzinfo=timezone.utc).timestamp()))
-          PY
-          )
-          printf 'started_at=%s\n' "$timestamp" >> "$GITHUB_OUTPUT"
       - name: Install and exercise the published version via the public Go proxy
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          BUDGET_STARTED_AT: ${{ steps.retry-budget.outputs.started_at || needs.publish.outputs.published_at }}
+          BUDGET_STARTED_AT: ${{ needs.publish.outputs.budget_started_at }}
+          BUDGET_ATTEMPT: ${{ needs.publish.outputs.budget_attempt }}
         run: |
           set -o pipefail
+          if [[ "$BUDGET_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo 'Rerun the publish job to refresh the post-release verification budget' >&2
+            exit 1
+          fi
           [[ "$BUDGET_STARTED_AT" =~ ^[0-9]+$ ]]
           check_budget() {
             local elapsed
