@@ -78,6 +78,7 @@ destination. Any off switch wins.
 
 - [Design](DESIGN.md)
 - [Changelog](CHANGELOG.md)
+- [Testing and release verification](TESTING.md)
 - [Punt Labs Go Logging and Telemetry Rules](https://github.com/punt-labs/punt-kit/blob/main/lang-rules/go/go-logging.md)
 
 ## License
